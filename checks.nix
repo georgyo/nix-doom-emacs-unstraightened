@@ -32,7 +32,6 @@ let
   doomDirs = makeDoomDirs emacs;
   common = {
     doomLocalDir = "~/.local/share/nix-doom-unstraightened";
-    experimentalFetchTree = true;
     emacs = emacs.overrideAttrs (old: {
       passthru = old.passthru // {
         withNativeCompilation = false;
@@ -148,5 +147,22 @@ in
 
   extraPackages = doomTest "extraPackages" { config.default = true; } {
     extraPackages = epkgs: [ epkgs.vterm ];
+  };
+
+  # A lock file whose entries no longer match the current pins must be
+  # ignored (with a warning), falling back to eval-time fetches.
+  fetch-hashes-fallback = mkDoom {
+    doomDir = minimalDoomDir;
+    # avy is installed (and pinned) by :config default, so this exercises the
+    # "entry present but stale" path, not just "entry missing".
+    fetchHashes = writeText "stale-fetch-hashes.json" (
+      builtins.toJSON {
+        avy = {
+          url = "https://example.invalid/avy";
+          rev = "0000000000000000000000000000000000000000";
+          hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        };
+      }
+    );
   };
 }

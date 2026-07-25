@@ -45,7 +45,6 @@
               (unstraightened.lib.doomFromPackages pkgs {
                 inherit doomDir emacs;
                 doomLocalDir = "~/.local/share/nix-doom-unstraightened";
-                experimentalFetchTree = true;
               }).doomEmacs.emacsWithPackages.deps
             );
           emacsen =

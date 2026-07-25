@@ -151,6 +151,9 @@
         {
           doom-emacs = default.doomEmacs;
           emacs-with-doom = default.emacsWithDoom;
+          # Writes/refreshes a fetchHashes lock file for the current doomdir
+          # input: `nix run .#generate-fetch-hashes -- doom-fetch-hashes.json`.
+          generate-fetch-hashes = default.doomEmacs.generateFetchHashes;
           doom-emacs-unset-profile = default.doomEmacs.override { profileName = ""; };
           doom-emacs-tangle = default.doomEmacs.override { tangleArgs = "."; };
         }
