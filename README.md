@@ -19,9 +19,12 @@ Doom Emacs and (almost) all module dependencies.
 macOS is covered by CI and reported as working by users, but not used by this
 project's author. Please file an issue if it does not work.
 
-You may encounter "Cannot find Git revision" errors on Nix versions newer than
-2.18.x (see [#14](https://github.com/marienz/nix-doom-emacs-unstraightened/issues/14)).
-Try enabling `experimentalFetchTree` to work around this (see below).
+Packages are fetched with `fetchTree` whenever the Nix evaluator supports it
+(any evaluator with flakes support does), avoiding the `fetchGit`-based
+"Cannot find Git revision" errors on Nix versions newer than 2.18.x
+(see [#14](https://github.com/marienz/nix-doom-emacs-unstraightened/issues/14)).
+The legacy `fetchGit` code path is only used on evaluators without `fetchTree`
+support.
 
 Please report any issues.
 
@@ -204,8 +207,13 @@ support use without flakes.
   `extraPackages = epkgs: [ epkgs.treesit-grammars.with-all-grammars ];`.
 
 - `experimentalFetchTree`: fetch packages using `fetchTree`, which is more
-  efficient but considered experimental in Nix (subject to changes which might
-  break fetches).
+  efficient than `fetchGit`: it fetches forge-generated tarballs where
+  possible instead of cloning git repositories.
+
+  Deprecated: this is now enabled by default whenever the Nix evaluator
+  supports `fetchTree`, so setting it should no longer be necessary. Set it to
+  `false` to force the legacy `fetchGit` code path as an escape hatch if you
+  encounter fetch issues (and please file an issue if you do).
 
 - `tangleArgs`: When set, Unstraightened runs `doom +org tangle` in `doomDir`.
   See `doom +org tangle --help` for the arguments you can use here, and see the

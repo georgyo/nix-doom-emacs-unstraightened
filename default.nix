@@ -26,7 +26,12 @@
   # Name of doom profile to use. Empty string to disable profile early in startup.
   profileName ? "nix",
   # Use fetchTree instead of fetchGit for package fetches.
-  experimentalFetchTree ? false,
+  #
+  # Deprecated: fetchTree is now used automatically whenever the Nix evaluator
+  # supports it, so setting this should no longer be necessary. Setting it to
+  # false forces the legacy fetchGit code path (only useful as an escape hatch
+  # if fetchTree fetches break).
+  experimentalFetchTree ? (builtins ? fetchTree),
   # Extra emacs packages from nixpkgs
   extraPackages ? epkgs: [ ],
   # Extra packages to add to $PATH
@@ -60,6 +65,20 @@
 }:
 let
   inherit (import ./fetch-overrides.nix) extraFiles extraPins extraUrls;
+
+  # fetchTree is preferred: it fetches forge-generated tarballs where possible
+  # (faster than git clones, and not affected by fetchGit breakage like
+  # https://github.com/marienz/nix-doom-emacs-unstraightened/issues/14).
+  # fetchGit is kept only for evaluators without fetchTree (Nix without the
+  # flakes / fetch-tree features enabled).
+  useFetchTree =
+    lib.warnIf (!experimentalFetchTree && (builtins ? fetchTree))
+      "nix-doom-emacs-unstraightened: experimentalFetchTree = false forces the deprecated fetchGit code path. This escape hatch will be removed in the future: please report whatever made you set it."
+      (
+        lib.throwIfNot (experimentalFetchTree -> (builtins ? fetchTree))
+          "nix-doom-emacs-unstraightened: this Nix evaluator does not support fetchTree. Enable the \"fetch-tree\" (or \"flakes\") experimental feature, or upgrade Nix."
+          experimentalFetchTree
+      );
 
   nonEmptyProfileName = if profileName != "" then profileName else "nix";
 
@@ -317,8 +336,9 @@ let
                       throw "${name}: cannot derive url from recipe ${recipe}"
                     )
                 );
-            # Use the fetchGit primop instead of nixpkgs's fetchFromGitHub because
-            # fetchGit allows fetching a specific git commit without a hash.
+            # Use the fetchTree / fetchGit primops instead of nixpkgs's
+            # fetchFromGitHub because they allow fetching a specific git commit
+            # without a hash.
             fetchGitArgs = {
               inherit url;
               rev = pin;
@@ -335,14 +355,28 @@ let
               # Always specify a ref to work around https://github.com/NixOS/nix/issues/10773
               ref = p.recipe.branch or "HEAD";
 
-              # TODO: remove if https://github.com/NixOS/nix/issues/11012 is fixed.
+              # Keep this false: shallow fetches of specific revs do not work with
+              # all git servers (https://github.com/NixOS/nix/issues/11012), and
+              # since Nix 2.23 fetchTree's git fetcher is shallow by default and
+              # ignores ref/allRefs while shallow.
               shallow = false;
             };
             src =
-              if experimentalFetchTree then
-                # Keep "builtins" for flake-compat compat
+              if useFetchTree then
+                # Keep "builtins" for flake-compat compat.
+                # (Also: accessing fetchTree through builtins avoids an eval-time
+                # error on evaluators that lack it but take the fetchGit branch.)
                 builtins.fetchTree (
-                  if lib.hasPrefix "https://github.com/" url then
+                  # Forge-generated tarballs do not include submodules, so only
+                  # take the tarball fast paths when submodules are not needed.
+                  if fetchGitArgs.submodules then
+                    (
+                      {
+                        type = "git";
+                      }
+                      // fetchGitArgs
+                    )
+                  else if lib.hasPrefix "https://github.com/" url then
                     let
                       tail = lib.removePrefix "https://github.com/" url;
                       split = lib.splitString "/" tail;
@@ -376,6 +410,7 @@ let
                     )
                 )
               else
+                # Legacy code path for evaluators without fetchTree.
                 fetchGit fetchGitArgs;
             # Run locally to avoid a network roundtrip.
             reqfile = runCommandLocal "${name}-deps" {

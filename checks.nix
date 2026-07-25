@@ -32,7 +32,6 @@ let
   doomDirs = makeDoomDirs emacs;
   common = {
     doomLocalDir = "~/.local/share/nix-doom-unstraightened";
-    experimentalFetchTree = true;
     emacs = emacs.overrideAttrs (old: {
       passthru = old.passthru // {
         withNativeCompilation = false;
