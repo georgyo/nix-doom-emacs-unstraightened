@@ -291,5 +291,15 @@ lib.flip lib.mapAttrs packages (
   let
     orig = esuper.${name};
   in
-  if (orig.passthru.doom-emacs-pinned or false) then package else orig
+  if (orig.passthru.doom-emacs-pinned or false) then
+    # Re-attach the pin layer's passthru: several of the replacements above are
+    # fresh derivations (melpaBuild / mkDerivation) that would otherwise drop
+    # it, hiding these packages from the fetchHashes lock generator.
+    package.overrideAttrs (old: {
+      passthru = (old.passthru or { }) // {
+        inherit (orig.passthru) doom-emacs-pinned unstraightenedFetchInfo;
+      };
+    })
+  else
+    orig
 )

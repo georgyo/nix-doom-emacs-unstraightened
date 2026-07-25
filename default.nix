@@ -36,8 +36,8 @@
   # called. getFlake is only visible when the flakes feature is actually
   # enabled (which implies a callable fetchTree on every such evaluator).
   experimentalFetchTree ? ((builtins ? fetchTree) && (builtins ? getFlake)),
-  # Path to a JSON file mapping package names to { url, rev, hash }, as
-  # written by the `generateFetchHashes` passthru script. When set, packages
+  # Path to a JSON file mapping package names to { url, rev, submodules, hash },
+  # as written by the `generateFetchHashes` passthru script. When set, packages
   # with a matching entry are fetched with nixpkgs's fetchgit (a fixed-output
   # derivation, fetched at build time) instead of an eval-time fetcher
   # (fetchTree / fetchGit). Packages without a valid entry fall back to the
@@ -390,22 +390,32 @@ let
             # eval-time fetcher. An entry is only used if its url and rev still
             # match, so a stale lock file cannot fetch the wrong source.
             lockEntry = fetchLock.${name} or null;
-            lockValid = lockEntry != null && lockEntry.rev or null == pin && lockEntry.url or null == url;
+            lockValid =
+              lockEntry != null
+              && lockEntry.rev or null == pin
+              && lockEntry.url or null == url
+              # Lock entries without the field were hashed without submodules.
+              && lockEntry.submodules or false == fetchGitArgs.submodules;
             missingLockMsg = "nix-doom-emacs-unstraightened: ${name}: no valid entry in fetchHashes file (rerun generateFetchHashes to update it)";
+            srcLocked = fetchgit {
+              inherit url;
+              rev = pin;
+              hash = lockEntry.hash;
+              fetchSubmodules = fetchGitArgs.submodules;
+            };
             src =
               if fetchHashes != null && lockValid then
-                fetchgit {
-                  inherit url;
-                  rev = pin;
-                  hash = lockEntry.hash;
-                  fetchSubmodules = fetchGitArgs.submodules;
-                }
+                srcLocked
               else if fetchHashes != null && strictFetchHashes then
                 throw missingLockMsg
               else
                 lib.warnIf (
                   fetchHashes != null
                 ) "${missingLockMsg}; falling back to an eval-time fetch" srcEvalTime;
+            # Like src, but never a strict-mode throw: dependency scanning is
+            # forced when evaluating generateFetchHashes, which must remain
+            # evaluable with a stale lock file in order to regenerate it.
+            scanSrc = if fetchHashes != null && lockValid then srcLocked else srcEvalTime;
             srcEvalTime =
               if useFetchTree then
                 # Keep "builtins" for flake-compat compat.
@@ -459,7 +469,8 @@ let
                 fetchGit fetchGitArgs;
             # Run locally to avoid a network roundtrip.
             reqfile = runCommandLocal "${name}-deps" {
-              inherit src name;
+              src = scanSrc;
+              inherit name;
               emacs = lib.getExe emacs;
               printDeps = ./build-helpers/print-deps.el;
             } "$emacs -Q --batch --script $printDeps $src $name > $out";
@@ -475,8 +486,11 @@ let
                 # elisp-packages-late checks for this.
                 doom-emacs-pinned = true;
                 # Consumed by the fetchHashes lock generator (see fetchInfo below).
+                # `name` is the fetchLock lookup key used above: record it here
+                # rather than deriving a key from pname/ename later, which can
+                # differ (or be absent) for aliased packages.
                 unstraightenedFetchInfo = {
-                  inherit url;
+                  inherit name url;
                   rev = pin;
                   submodules = fetchGitArgs.submodules;
                 };
@@ -546,24 +560,24 @@ let
   # build, so generating a lock file does not require one).
   fetchInfo =
     let
+      # Key pinned packages by their lock name so aliased packages built from
+      # the same derivation (e.g. opencl-mode = opencl-c-mode) each keep their
+      # own entry; everything else dedups by derivation name.
+      mkItem = p: {
+        key =
+          if p ? unstraightenedFetchInfo then "locked:${p.unstraightenedFetchInfo.name}" else "drv:${p.name}";
+        inherit p;
+      };
       closure = builtins.genericClosure {
-        startSet = map (p: {
-          key = p.name;
-          inherit p;
-        }) (lib.filter lib.isDerivation (packageList doomEmacsPackages));
-        operator =
-          { p, ... }:
-          map (d: {
-            key = d.name;
-            p = d;
-          }) (lib.filter lib.isDerivation (p.packageRequires or [ ]));
+        startSet = map mkItem (lib.filter lib.isDerivation (packageList doomEmacsPackages));
+        operator = { p, ... }: map mkItem (lib.filter lib.isDerivation (p.packageRequires or [ ]));
       };
     in
     lib.listToAttrs (
       lib.concatMap (
         { p, ... }:
         lib.optional (p ? unstraightenedFetchInfo) (
-          lib.nameValuePair (p.ename or p.pname) p.unstraightenedFetchInfo
+          lib.nameValuePair p.unstraightenedFetchInfo.name (removeAttrs p.unstraightenedFetchInfo [ "name" ])
         )
       ) closure
     );
@@ -595,10 +609,11 @@ let
         local name url rev submodules hash
         IFS=$'\t' read -r name url rev submodules <<< "$1"
         # Keep the existing hash if this pin did not change.
-        if jq -e --arg n "$name" --arg u "$url" --arg r "$rev" \
-          '.[$n] | select(.url == $u and .rev == $r and ((.hash // "") != ""))' \
+        if jq -e --arg n "$name" --arg u "$url" --arg r "$rev" --argjson s "$submodules" \
+          '.[$n] | select(.url == $u and .rev == $r and ((.submodules // false) == $s) and ((.hash // "") != ""))' \
           <<< "$existing" > /dev/null; then
-          jq --arg n "$name" '{($n): .[$n]}' <<< "$existing" > "$tmpdir/$name.json"
+          jq --arg n "$name" --argjson s "$submodules" '{($n): (.[$n] + { submodules: $s })}' \
+            <<< "$existing" > "$tmpdir/$name.json"
           return
         fi
         echo "prefetching $name ($url @ $rev)" >&2
@@ -607,17 +622,23 @@ let
           args+=(--fetch-submodules)
         fi
         hash=$(nix-prefetch-git "''${args[@]}" | jq -re '.hash')
-        jq -n --arg n "$name" --arg u "$url" --arg r "$rev" --arg h "$hash" \
-          '{($n): {url: $u, rev: $r, hash: $h}}' > "$tmpdir/$name.json"
+        if [[ "$hash" != sha256-* ]]; then
+          echo "unexpected hash for $name: $hash" >&2
+          return 1
+        fi
+        jq -n --arg n "$name" --arg u "$url" --arg r "$rev" --argjson s "$submodules" --arg h "$hash" \
+          '{($n): {url: $u, rev: $r, submodules: $s, hash: $h}}' > "$tmpdir/$name.json"
       }
       export -f prefetch_one
 
-      # The single quotes around the inner bash -c command are intentional.
+      # The single quotes around the inner bash -c command are intentional;
+      # set -e in the child makes xargs propagate prefetch failures (exit 123).
       # shellcheck disable=SC2016
       jq -r 'to_entries[]
         | [.key, .value.url, .value.rev, (.value.submodules // false | tostring)]
         | @tsv' "$info" \
-        | xargs -d '\n' -P "''${UNSTRAIGHTENED_PREFETCH_JOBS:-8}" -I{} bash -c 'prefetch_one "$1"' _ {}
+        | xargs -d '\n' -P "''${UNSTRAIGHTENED_PREFETCH_JOBS:-8}" -I{} \
+          bash -c 'set -euo pipefail; prefetch_one "$1"' _ {}
 
       jq -s -S 'add // {}' "$tmpdir"/*.json > "$lockfile.tmp"
       mv "$lockfile.tmp" "$lockfile"

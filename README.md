@@ -216,7 +216,7 @@ support use without flakes.
   encounter fetch issues (and please file an issue if you do).
 
 - `fetchHashes`: path to a JSON lock file mapping package names to `{ url,
-  rev, hash }`. When set, packages with a matching entry are fetched using
+  rev, submodules, hash }`. When set, packages with a matching entry are fetched using
   nixpkgs's `fetchgit` — a fixed-output derivation fetched at build time —
   instead of an eval-time fetcher (`fetchTree` / `fetchGit`). See [Hash-locked
   fetching](#hash-locked-fetching-no-eval-time-fetches).

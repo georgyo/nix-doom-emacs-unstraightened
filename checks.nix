@@ -153,10 +153,12 @@ in
   # ignored (with a warning), falling back to eval-time fetches.
   fetch-hashes-fallback = mkDoom {
     doomDir = minimalDoomDir;
+    # avy is installed (and pinned) by :config default, so this exercises the
+    # "entry present but stale" path, not just "entry missing".
     fetchHashes = writeText "stale-fetch-hashes.json" (
       builtins.toJSON {
-        evil = {
-          url = "https://example.invalid/evil";
+        avy = {
+          url = "https://example.invalid/avy";
           rev = "0000000000000000000000000000000000000000";
           hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         };

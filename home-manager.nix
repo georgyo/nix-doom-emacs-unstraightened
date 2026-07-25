@@ -104,7 +104,7 @@ in
         default = null;
         example = literalExpression "./doom-fetch-hashes.json";
         description = ''
-          JSON file mapping package names to { url, rev, hash }.
+          JSON file mapping package names to { url, rev, submodules, hash }.
 
           When set, packages with a matching entry are fetched with nixpkgs's
           fetchgit (a fixed-output derivation, fetched at build time) instead
@@ -114,9 +114,9 @@ in
           Generate (and refresh after changing your Doom configuration or
           updating the flake inputs) with:
 
-              nix run $(nix build --print-out-paths --no-link \
-                <flake>#homeConfigurations.<name>.config.programs.doom-emacs.finalDoomPackage.generateFetchHashes) \
-                -- doom-fetch-hashes.json
+              "$(nix build --print-out-paths --no-link \
+                <flake>#homeConfigurations.<name>.config.programs.doom-emacs.finalDoomPackage.generateFetchHashes \
+              )"/bin/generate-fetch-hashes doom-fetch-hashes.json
 
           or build `finalDoomPackage.generateFetchHashes` any other way and
           run the resulting script with the lock file path as its argument.
