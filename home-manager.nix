@@ -80,8 +80,8 @@ in
 
       experimentalFetchTree = mkOption {
         type = types.bool;
-        default = builtins ? fetchTree;
-        defaultText = literalExpression "builtins ? fetchTree";
+        default = (builtins ? fetchTree) && (builtins ? getFlake);
+        defaultText = literalExpression "(builtins ? fetchTree) && (builtins ? getFlake)";
         example = false;
         description = ''
           Fetch packages using fetchTree instead of fetchGit.
@@ -91,10 +91,45 @@ in
           of using git.
 
           Deprecated: this is now enabled automatically whenever the Nix
-          evaluator supports fetchTree (which any evaluator able to evaluate
-          this flake does). Setting it to false forces the legacy fetchGit
-          code path, as an escape hatch in case of fetch issues. Please report
-          an issue if you need to do that.
+          evaluator supports fetchTree (evaluators with the flakes feature
+          enabled do; the legacy fetchGit path remains for those without).
+          Setting it to false forces the legacy fetchGit code path, as an
+          escape hatch in case of fetch issues. Please report an issue if you
+          need to do that.
+        '';
+      };
+
+      fetchHashes = mkOption {
+        type = types.nullOr types.path;
+        default = null;
+        example = literalExpression "./doom-fetch-hashes.json";
+        description = ''
+          JSON file mapping package names to { url, rev, hash }.
+
+          When set, packages with a matching entry are fetched with nixpkgs's
+          fetchgit (a fixed-output derivation, fetched at build time) instead
+          of an eval-time fetcher (fetchTree / fetchGit). Packages without a
+          valid entry fall back to an eval-time fetch, with a warning.
+
+          Generate (and refresh after changing your Doom configuration or
+          updating the flake inputs) with:
+
+              nix run $(nix build --print-out-paths --no-link \
+                <flake>#homeConfigurations.<name>.config.programs.doom-emacs.finalDoomPackage.generateFetchHashes) \
+                -- doom-fetch-hashes.json
+
+          or build `finalDoomPackage.generateFetchHashes` any other way and
+          run the resulting script with the lock file path as its argument.
+        '';
+      };
+
+      strictFetchHashes = mkOption {
+        type = types.bool;
+        default = false;
+        example = true;
+        description = ''
+          Fail evaluation instead of falling back to an eval-time fetcher
+          when fetchHashes is set but has no valid entry for a package.
         '';
       };
 
@@ -218,6 +253,8 @@ in
             emacs
             profileName
             experimentalFetchTree
+            fetchHashes
+            strictFetchHashes
             extraPackages
             extraBinPackages
             tangleArgs

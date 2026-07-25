@@ -148,4 +148,19 @@ in
   extraPackages = doomTest "extraPackages" { config.default = true; } {
     extraPackages = epkgs: [ epkgs.vterm ];
   };
+
+  # A lock file whose entries no longer match the current pins must be
+  # ignored (with a warning), falling back to eval-time fetches.
+  fetch-hashes-fallback = mkDoom {
+    doomDir = minimalDoomDir;
+    fetchHashes = writeText "stale-fetch-hashes.json" (
+      builtins.toJSON {
+        evil = {
+          url = "https://example.invalid/evil";
+          rev = "0000000000000000000000000000000000000000";
+          hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        };
+      }
+    );
+  };
 }

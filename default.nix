@@ -31,7 +31,21 @@
   # supports it, so setting this should no longer be necessary. Setting it to
   # false forces the legacy fetchGit code path (only useful as an escape hatch
   # if fetchTree fetches break).
-  experimentalFetchTree ? (builtins ? fetchTree),
+  # Note the getFlake check: Nix 2.4-2.18 and Lix before 2.93 register
+  # fetchTree in builtins even with flakes disabled, but error out when it is
+  # called. getFlake is only visible when the flakes feature is actually
+  # enabled (which implies a callable fetchTree on every such evaluator).
+  experimentalFetchTree ? ((builtins ? fetchTree) && (builtins ? getFlake)),
+  # Path to a JSON file mapping package names to { url, rev, hash }, as
+  # written by the `generateFetchHashes` passthru script. When set, packages
+  # with a matching entry are fetched with nixpkgs's fetchgit (a fixed-output
+  # derivation, fetched at build time) instead of an eval-time fetcher
+  # (fetchTree / fetchGit). Packages without a valid entry fall back to the
+  # eval-time fetcher (or fail if strictFetchHashes is set).
+  fetchHashes ? null,
+  # Fail evaluation instead of falling back to an eval-time fetcher when
+  # fetchHashes is set but has no valid entry for a package.
+  strictFetchHashes ? false,
   # Extra emacs packages from nixpkgs
   extraPackages ? epkgs: [ ],
   # Extra packages to add to $PATH
@@ -50,7 +64,10 @@
   callPackage,
   callPackages,
   fd,
+  fetchgit,
   git,
+  jq,
+  nix-prefetch-git,
   ripgrep,
   emacsPackagesFor,
   lib,
@@ -61,22 +78,28 @@
   stdenvNoCC,
   symlinkJoin,
   toInit,
+  writeShellApplication,
+  writeText,
   writeTextDir,
 }:
 let
   inherit (import ./fetch-overrides.nix) extraFiles extraPins extraUrls;
 
+  fetchLock = if fetchHashes == null then { } else lib.importJSON fetchHashes;
+
   # fetchTree is preferred: it fetches forge-generated tarballs where possible
   # (faster than git clones, and not affected by fetchGit breakage like
   # https://github.com/marienz/nix-doom-emacs-unstraightened/issues/14).
-  # fetchGit is kept only for evaluators without fetchTree (Nix without the
-  # flakes / fetch-tree features enabled).
+  # fetchGit is kept only for evaluators that cannot use fetchTree. Mirrors the
+  # experimentalFetchTree default (see the comment there for the getFlake check).
+  fetchTreeUsable = (builtins ? fetchTree) && (builtins ? getFlake);
+
   useFetchTree =
-    lib.warnIf (!experimentalFetchTree && (builtins ? fetchTree))
+    lib.warnIf (!experimentalFetchTree && fetchTreeUsable)
       "nix-doom-emacs-unstraightened: experimentalFetchTree = false forces the deprecated fetchGit code path. This escape hatch will be removed in the future: please report whatever made you set it."
       (
         lib.throwIfNot (experimentalFetchTree -> (builtins ? fetchTree))
-          "nix-doom-emacs-unstraightened: this Nix evaluator does not support fetchTree. Enable the \"fetch-tree\" (or \"flakes\") experimental feature, or upgrade Nix."
+          "nix-doom-emacs-unstraightened: this Nix evaluator does not support fetchTree. Enable the \"flakes\" experimental feature (or \"fetch-tree\" on Nix 2.19+; Lix only has \"flakes\"), or upgrade Nix."
           experimentalFetchTree
       );
 
@@ -344,9 +367,9 @@ let
               rev = pin;
               allRefs = true;
               # Skip submodules by default because they seem to be hitting
-              # https://github.com/NixOS/nix/issues/10773 (or a similar caching issue) and for
-              # parity between fetchTree's github fetcher and fetchGit (GitHub's exports don't
-              # seem to contain submodules).
+              # https://github.com/NixOS/nix/issues/10773 (or a similar caching issue).
+              # (Packages that do need submodules never use the forge tarball
+              # fetchers: see the dispatch below.)
               submodules = !(p.recipe.nonrecursive or true);
               # TODO: pull ref from derivation.src when not pulling it from p.recipe?
               # Note Doom does have packages with pin + branch (or nonrecursive) set,
@@ -361,7 +384,29 @@ let
               # ignores ref/allRefs while shallow.
               shallow = false;
             };
+            # Prefer a hash from the fetchHashes lock file: with a known hash we
+            # can use nixpkgs's fetchgit (a fixed-output derivation fetched at
+            # build time, substitutable from binary caches) instead of an
+            # eval-time fetcher. An entry is only used if its url and rev still
+            # match, so a stale lock file cannot fetch the wrong source.
+            lockEntry = fetchLock.${name} or null;
+            lockValid = lockEntry != null && lockEntry.rev or null == pin && lockEntry.url or null == url;
+            missingLockMsg = "nix-doom-emacs-unstraightened: ${name}: no valid entry in fetchHashes file (rerun generateFetchHashes to update it)";
             src =
+              if fetchHashes != null && lockValid then
+                fetchgit {
+                  inherit url;
+                  rev = pin;
+                  hash = lockEntry.hash;
+                  fetchSubmodules = fetchGitArgs.submodules;
+                }
+              else if fetchHashes != null && strictFetchHashes then
+                throw missingLockMsg
+              else
+                lib.warnIf (
+                  fetchHashes != null
+                ) "${missingLockMsg}; falling back to an eval-time fetch" srcEvalTime;
+            srcEvalTime =
               if useFetchTree then
                 # Keep "builtins" for flake-compat compat.
                 # (Also: accessing fetchTree through builtins avoids an eval-time
@@ -429,6 +474,12 @@ let
               passthru = (old.passthru or { }) // {
                 # elisp-packages-late checks for this.
                 doom-emacs-pinned = true;
+                # Consumed by the fetchHashes lock generator (see fetchInfo below).
+                unstraightenedFetchInfo = {
+                  inherit url;
+                  rev = pin;
+                  submodules = fetchGitArgs.submodules;
+                };
               };
             })
           else
@@ -486,9 +537,93 @@ let
 
   # Step 3: Build an emacsWithPackages, pulling all packages from step 1 from
   # the set from step 2.
-  emacsWithPackages = doomEmacsPackages.emacsWithPackages (
-    epkgs: (lib.attrVals (lib.attrNames doomPackageSet) epkgs) ++ (extraPackages epkgs)
-  );
+  packageList = epkgs: (lib.attrVals (lib.attrNames doomPackageSet) epkgs) ++ (extraPackages epkgs);
+  emacsWithPackages = doomEmacsPackages.emacsWithPackages packageList;
+
+  # Every pinned package reachable from the requested package set, mapped to
+  # the information needed to prefetch it. This is the input for
+  # generateFetchHashes (and uses the same eval-time fetches as a normal
+  # build, so generating a lock file does not require one).
+  fetchInfo =
+    let
+      closure = builtins.genericClosure {
+        startSet = map (p: {
+          key = p.name;
+          inherit p;
+        }) (lib.filter lib.isDerivation (packageList doomEmacsPackages));
+        operator =
+          { p, ... }:
+          map (d: {
+            key = d.name;
+            p = d;
+          }) (lib.filter lib.isDerivation (p.packageRequires or [ ]));
+      };
+    in
+    lib.listToAttrs (
+      lib.concatMap (
+        { p, ... }:
+        lib.optional (p ? unstraightenedFetchInfo) (
+          lib.nameValuePair (p.ename or p.pname) p.unstraightenedFetchInfo
+        )
+      ) closure
+    );
+
+  fetchInfoFile = writeText "unstraightened-fetch-info.json" (builtins.toJSON fetchInfo);
+
+  # Writes (or refreshes) the JSON file consumed by the fetchHashes argument.
+  # Entries whose url and rev are unchanged keep their hash; everything else
+  # is prefetched with nix-prefetch-git, which computes the same hash
+  # nixpkgs's fetchgit expects.
+  generateFetchHashes = writeShellApplication {
+    name = "generate-fetch-hashes";
+    runtimeInputs = [
+      jq
+      nix-prefetch-git
+    ];
+    text = ''
+      lockfile="''${1:?usage: generate-fetch-hashes LOCKFILE (updated in place, created if missing)}"
+      info=${fetchInfoFile}
+      existing="{}"
+      if [[ -e "$lockfile" ]]; then
+        existing=$(cat "$lockfile")
+      fi
+      tmpdir=$(mktemp -d)
+      trap 'rm -rf "$tmpdir"' EXIT
+      export existing tmpdir
+
+      prefetch_one() {
+        local name url rev submodules hash
+        IFS=$'\t' read -r name url rev submodules <<< "$1"
+        # Keep the existing hash if this pin did not change.
+        if jq -e --arg n "$name" --arg u "$url" --arg r "$rev" \
+          '.[$n] | select(.url == $u and .rev == $r and ((.hash // "") != ""))' \
+          <<< "$existing" > /dev/null; then
+          jq --arg n "$name" '{($n): .[$n]}' <<< "$existing" > "$tmpdir/$name.json"
+          return
+        fi
+        echo "prefetching $name ($url @ $rev)" >&2
+        local args=(--url "$url" --rev "$rev" --quiet)
+        if [[ "$submodules" == "true" ]]; then
+          args+=(--fetch-submodules)
+        fi
+        hash=$(nix-prefetch-git "''${args[@]}" | jq -re '.hash')
+        jq -n --arg n "$name" --arg u "$url" --arg r "$rev" --arg h "$hash" \
+          '{($n): {url: $u, rev: $r, hash: $h}}' > "$tmpdir/$name.json"
+      }
+      export -f prefetch_one
+
+      # The single quotes around the inner bash -c command are intentional.
+      # shellcheck disable=SC2016
+      jq -r 'to_entries[]
+        | [.key, .value.url, .value.rev, (.value.submodules // false | tostring)]
+        | @tsv' "$info" \
+        | xargs -d '\n' -P "''${UNSTRAIGHTENED_PREFETCH_JOBS:-8}" -I{} bash -c 'prefetch_one "$1"' _ {}
+
+      jq -s -S 'add // {}' "$tmpdir"/*.json > "$lockfile.tmp"
+      mv "$lockfile.tmp" "$lockfile"
+      echo "wrote $lockfile ($(jq 'length' "$lockfile") entries)" >&2
+    '';
+  };
 
   # Step 4: build a DOOMDIR, Doom profile and profile loader using Emacs from
   # step 3 and packages.el from step 1.
@@ -546,6 +681,10 @@ let
     profileName = nonEmptyProfileName;
 
     nativeBuildInputs = [ makeBinaryWrapper ];
+
+    passthru = {
+      inherit fetchInfo fetchInfoFile generateFetchHashes;
+    };
   };
 
   emacsWithDoom = stdenvNoCC.mkDerivation {
@@ -557,6 +696,10 @@ let
     # Force local build as it's near-trivial.
     preferLocalBuild = true;
     allowSubstitutes = false;
+
+    passthru = {
+      inherit fetchInfo fetchInfoFile generateFetchHashes;
+    };
   };
 in
 {

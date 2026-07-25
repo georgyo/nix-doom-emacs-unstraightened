@@ -215,6 +215,16 @@ support use without flakes.
   `false` to force the legacy `fetchGit` code path as an escape hatch if you
   encounter fetch issues (and please file an issue if you do).
 
+- `fetchHashes`: path to a JSON lock file mapping package names to `{ url,
+  rev, hash }`. When set, packages with a matching entry are fetched using
+  nixpkgs's `fetchgit` — a fixed-output derivation fetched at build time —
+  instead of an eval-time fetcher (`fetchTree` / `fetchGit`). See [Hash-locked
+  fetching](#hash-locked-fetching-no-eval-time-fetches).
+
+- `strictFetchHashes`: fail evaluation instead of falling back to an
+  eval-time fetcher when `fetchHashes` is set but has no valid entry for a
+  package.
+
 - `tangleArgs`: When set, Unstraightened runs `doom +org tangle` in `doomDir`.
   See `doom +org tangle --help` for the arguments you can use here, and see the
   [Org-mode manual](https://orgmode.org/manual/Extracting-Source-Code.html) for
@@ -244,6 +254,45 @@ The Home Manager module supports the same options, as well as:
 - `provideEmacs`: disable this to only provide a `doom-emacs` binary, not an
   `emacs` binary (that is: it switches from `emacsWithDoom` to `doomEmacs`). Use
   this if you want to install vanilla Emacs in parallel.
+
+### Hash-locked fetching (no eval-time fetches)
+
+By default, Unstraightened fetches pinned packages at evaluation time using
+`fetchTree` (or `fetchGit`), because Doom pins packages to git commits without
+content hashes. This works, but it means evaluation needs network access, and
+fetched sources cannot be substituted from a binary cache.
+
+If you provide the hashes, Unstraightened will instead fetch packages with
+nixpkgs's `fetchgit`: an ordinary fixed-output derivation, fetched at build
+time, substitutable, and compatible with restricted evaluation. To use this:
+
+1. Generate a lock file. The `generateFetchHashes` passthru of `doomEmacs` /
+   `emacsWithDoom` is a script that writes one for exactly the package set
+   your configuration uses:
+
+   ```shell
+   # When using this flake directly:
+   nix run github:marienz/nix-doom-emacs-unstraightened#generate-fetch-hashes \
+     --override-input doomdir ~/.config/doom -- doom-fetch-hashes.json
+   ```
+
+   With Home Manager, build the script from your own configuration instead:
+   `config.programs.doom-emacs.finalDoomPackage.generateFetchHashes`.
+
+2. Pass the file back in with `fetchHashes = ./doom-fetch-hashes.json;` (the
+   Home Manager option has the same name).
+
+3. Re-run the generator whenever you change your Doom configuration or update
+   the flake's inputs. Unchanged pins keep their hashes, so only new or
+   changed packages are prefetched (set `UNSTRAIGHTENED_PREFETCH_JOBS` to
+   control prefetch parallelism; default 8). Packages missing from the lock
+   file (or whose pin no longer matches) fall back to an eval-time fetch with
+   a warning — set `strictFetchHashes = true;` to make that an error instead.
+
+Note this does not remove [IFD](https://nix.dev/manual/nix/2.34/language/import-from-derivation):
+determining *which* packages to install still evaluates Doom's CLI output, and
+dependency detection for packages not in emacs-overlay still reads package
+headers. It only removes eval-time *fetching*.
 
 ## Comparison to "normal" Doom Emacs
 
